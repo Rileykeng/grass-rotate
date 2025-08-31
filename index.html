@@ -1,0 +1,682 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8" />
+  <title>if (WORLDSETUP) { addCloud(255); } .js</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <script src="https://cdn.jsdelivr.net/npm/p5@1.9.4/lib/p5.min.js"></script>
+  <style>
+    html,body{height:100%}
+    body{
+      margin:0; color:#111; font-family:system-ui,Arial;
+      background: linear-gradient(to bottom, #3d6db4 60%, #96c69e 170%); /* 兜底 */
+    }
+    canvas{display:block}
+  </style>
+</head>
+<body>
+<script>
+/* ========================= 资源 ========================= */
+let img, potTex;                 // 履带贴图（grass.png）
+let worldImg;                    // 最底层图片（项目根目录：world.png）
+
+/* ========================= Metaball 渐变遮罩（着色器） ========================= */
+let metaShader;
+const MAX_BALLS   = 32;
+
+/* —— 活动范围：中央长方形（软限制） —— */
+const RECT_CENTER   = {x:0.5, y:0.5};
+const RECT_HALFSIZE = {x:0.30, y:0.20};
+const RECT_FEATHER  = 0.06;
+
+/* —— 渐变色 —— */
+const META_TOP    = [0x3d/255, 0x6d/255, 0xb4/255]; // 蓝
+const META_BOTTOM = [0x96/255, 0xc6/255, 0x9e/255]; // 绿
+
+/* —— 阴影/边缘 —— */
+const META_THRESH = 1.0;
+const META_EDGE   = 0.08;  // 阴影稍明显
+const META_SHADOW = 0.68;
+
+/* —— 渐变比例控制（让蓝色占比更大且更往下） —— */
+const GRAD_SHIFT = -0.13;  // 负值=蓝色往下延伸（-0.10~-0.30 可调）
+const GRAD_GAMMA = 1.7;    // >1 延后过渡（蓝色占比更大；1.2~2.0 可调）
+
+/* —— 开合节奏（秒） —— */
+const OPEN_DUR   = 0.40;
+const OPEN_HOLD  = 3.00;
+const CLOSE_DUR  = 0.50;
+const CLOSE_HOLD = 1.80;
+
+/* —— 小球（活动边缘） —— */
+const BALL_COUNT = 7;
+let balls = [];
+let cycleStartMs = 0;
+
+const V_BASE=0.18, V_NOISE=0.28, V_MAX=0.45;  // 拉扯感稍强
+const R_BASE_MIN=0.07, R_BASE_MAX=0.12;
+const R_AMP_MIN=0.06,  R_AMP_MAX=0.12;
+const PHASE_MIN=0.6,   PHASE_MAX=1.1;
+
+/* ========================= 履带参数 ========================= */
+const ROLLER_RADIUS = 60;
+const ROLLER_SPAN   = 680;
+const BELT_HEIGHT   = 100;
+const DENSITY_PER_100PX = 60;
+const TILE_SIZE = 160;
+const SPEED = 0.18;
+let samples = [], loopLength = 0, uScale=1, vScale=1;
+const FILTER_MODE='LINEAR', USE_ANISO=true, ANISO_LEVEL=8;
+
+/* ========================= 20面体 & 交替10面逻辑 ========================= */
+const DEC_SIDES   = 20;
+const DEC_RADIUS  = 430;
+const DEC_HEIGHT  = 90;
+const DEC_Y_FRAC  = 0.3;
+
+/* 侧面边线 */
+const DEC_STROKE  = [0,0,0,180];
+const DEC_STROKE_W= 0.3;
+
+/* —— 放射线（顶/底面顶点连接到中心点） —— */
+const DEC_SPOKE   = [0,0,0,200];
+const DEC_SPOKE_W = 0.4;
+
+const DEC_AUTO_SPIN = true;
+const DEC_SPIN_SPEED=0.001;
+const DEC_ALLOW_DRAG= true;
+
+// 原本颜色：半透明浅蓝
+const BASE_FILL = [120,170,220,110];
+let baseTex; // 单色 2x2 贴图
+
+// 相机姿态
+let decRotY=0, decRotX=-0.18, decRotZ=0;
+
+/* ====== 云图资源（.jpg 且 1..14） ====== */
+const CLOUD_COUNT = 14;
+const CLOUD_EXT = 'jpg';
+let cloudImgs = [];
+
+// 交替组：A=偶数面 10 张；B=奇数面 10 张
+const SHOW_MS = 1500; // 每组停留
+let phaseStart = 0;
+let useOddGroupFirst = 0;
+let currentGroup = 0;
+
+/* === 图片切换“加载过渡”参数 === */
+const FACE_FADE_MS  = 300;  // 单个面的淡入/淡出时长（毫秒）
+const FACE_EPSILON  = 0.1;  // 叠加两层时沿法线的微小位移，避免深度冲突
+
+// 当前面显示的纹理、目标纹理、过渡起始
+let currentTex = new Array(DEC_SIDES).fill(null);
+let targetTex  = new Array(DEC_SIDES).fill(null);
+let transStart = new Array(DEC_SIDES).fill(0);
+
+// 仅用于记录当轮“选中的图库索引”（方便调试）
+let faceTexIdx = new Array(DEC_SIDES).fill(-1);
+let pickPool = [];
+
+/* ========================= 预加载 ========================= */
+function preload(){
+  img = loadImage('grass.png');
+  worldImg = loadImage('world.png');
+  for(let i=1;i<=CLOUD_COUNT;i++){
+    cloudImgs.push(loadImage(`cloud/${i}.${CLOUD_EXT}`));
+  }
+}
+
+/* ========================= 着色器源码 ========================= */
+const metaVert = `
+precision mediump float;
+attribute vec3 aPosition;
+attribute vec2 aTexCoord;
+uniform mat4 uProjectionMatrix;
+uniform mat4 uModelViewMatrix;
+varying vec2 vTexCoord;
+void main(){
+  vTexCoord = aTexCoord;
+  gl_Position = uProjectionMatrix * uModelViewMatrix * vec4(aPosition,1.0);
+}
+`;
+const metaFrag = `
+precision mediump float;
+varying vec2 vTexCoord;
+uniform int   uCount;
+uniform vec2  uBalls[${MAX_BALLS}];
+uniform float uRadii[${MAX_BALLS}];
+uniform vec3  uColorTop;
+uniform vec3  uColorBottom;
+uniform float uThreshold;
+uniform float uEdge;
+uniform float uShadow;
+uniform float uGate;
+uniform vec2  uRectMin;
+uniform vec2  uRectMax;
+uniform float uRectFeather;
+
+/* 新增：控制渐变比例（让蓝色更“往下、更占比”） */
+uniform float uGradShift;   // 垂直偏移：<0 往下推蓝色，>0 往上推
+uniform float uGradGamma;   // 曲线指数：>1 延缓过渡（蓝色占比更大）
+
+float rectMaskSoft(vec2 uv, vec2 mn, vec2 mx, float feather){
+  float fx = smoothstep(mn.x, mn.x + feather, uv.x) * (1.0 - smoothstep(mx.x - feather, mx.x, uv.x));
+  float fy = smoothstep(mn.y, mn.y + feather, uv.y) * (1.0 - smoothstep(mx.y - feather, mx.y, uv.y));
+  return fx * fy;
+}
+
+void main(){
+  // 渐变：先做偏移，再指数拉伸
+  float y = clamp(vTexCoord.y + uGradShift, 0.0, 1.0);
+  y = pow(y, uGradGamma);
+  vec3 grad = mix(uColorTop, uColorBottom, y);
+
+  float field = 0.0;
+  for(int i=0;i<${MAX_BALLS};i++){
+    if(i >= uCount) break;
+    vec2 d = vTexCoord - uBalls[i];
+    float dist2 = max(dot(d,d), 1e-6);
+    float r = uRadii[i];
+    field += (r*r) / dist2;
+  }
+  field *= max(uGate, 1e-5);
+  float rmask = rectMaskSoft(vTexCoord, uRectMin, uRectMax, uRectFeather);
+  field *= rmask;
+
+  float outside = step(field, uThreshold);
+  float ring = 1.0 - smoothstep(uThreshold, uThreshold + uEdge, field);
+  float ringAlpha = ring * uShadow;
+
+  vec3  color = mix(vec3(0.0), grad, outside);
+  float alpha = mix(ringAlpha, 1.0, outside);
+  gl_FragColor = vec4(color, alpha);
+}
+`;
+
+/* ========================= 初始化 ========================= */
+function setup(){
+  createCanvas(windowWidth, windowHeight, WEBGL);
+  setAttributes('alpha', true);
+  noStroke();
+  textureMode(NORMAL);
+  textureWrap(REPEAT, REPEAT);
+
+  metaShader = createShader(metaVert, metaFrag);
+  initMovingBallsInRect();
+
+  buildTrack();
+  makePOTTexture();
+
+  // 半透明底色纹理
+  baseTex = createGraphics(2,2);
+  baseTex.noStroke();
+  baseTex.clear();
+  baseTex.fill(BASE_FILL[0], BASE_FILL[1], BASE_FILL[2], BASE_FILL[3]);
+  baseTex.rect(0,0,2,2);
+
+  // 初始所有面显示底色
+  for(let i=0;i<DEC_SIDES;i++){ currentTex[i] = baseTex; }
+
+  useOddGroupFirst = floor(random(2));
+  currentGroup = useOddGroupFirst;
+  assignGroupTextures(currentGroup); // 触发一半面的淡入
+  phaseStart = millis();
+  cycleStartMs = millis();
+}
+
+/* ========================= 绘制 ========================= */
+function draw(){
+  clear();
+  noLights();
+
+  drawBackgroundMetaball();
+  drawDecagonWall();
+  drawBelt();
+}
+
+/* 背景（world.png + 渐变 + metaball 破洞） */
+function drawBackgroundMetaball(){
+  const gl = drawingContext;
+  gl.disable(gl.DEPTH_TEST);
+  gl.depthMask(false);
+
+  resetShader();
+  imageMode(CENTER);
+  image(worldImg, 0, 0, width, height);
+
+  shader(metaShader);
+  updateBalls(deltaTime/1000);
+  const gate = computeGate();
+
+  const ballsFlat = [], radiiFlat = [];
+  for(let i=0;i<MAX_BALLS;i++){
+    if(i<balls.length){ ballsFlat.push(balls[i].x, balls[i].y); radiiFlat.push(balls[i].r); }
+    else{ ballsFlat.push(-10,-10); radiiFlat.push(0.0); }
+  }
+  const mn = {x: RECT_CENTER.x - RECT_HALFSIZE.x, y: RECT_CENTER.y - RECT_HALFSIZE.y};
+  const mx = {x: RECT_CENTER.x + RECT_HALFSIZE.x, y: RECT_CENTER.y + RECT_HALFSIZE.y};
+
+  metaShader.setUniform('uCount', balls.length);
+  metaShader.setUniform('uBalls', ballsFlat);
+  metaShader.setUniform('uRadii', radiiFlat);
+  metaShader.setUniform('uColorTop', META_TOP);
+  metaShader.setUniform('uColorBottom', META_BOTTOM);
+  metaShader.setUniform('uThreshold', META_THRESH);
+  metaShader.setUniform('uEdge', META_EDGE);
+  metaShader.setUniform('uShadow', META_SHADOW);
+  metaShader.setUniform('uGate', gate);
+  metaShader.setUniform('uRectMin', [mn.x, mn.y]);
+  metaShader.setUniform('uRectMax', [mx.x, mx.y]);
+  metaShader.setUniform('uRectFeather', RECT_FEATHER);
+
+  // ⭐ 新增：控制渐变比例（蓝色更大、更靠下）
+  metaShader.setUniform('uGradShift', GRAD_SHIFT);
+  metaShader.setUniform('uGradGamma', GRAD_GAMMA);
+
+  rectMode(CENTER);
+  noStroke();
+  rect(0, 0, width, height);
+  resetShader();
+
+  gl.depthMask(true);
+  gl.enable(gl.DEPTH_TEST);
+}
+
+/* ========================= 活动边缘小球 ========================= */
+function initMovingBallsInRect(){
+  balls.length = 0;
+  for(let i=0;i<BALL_COUNT;i++){
+    const x = random(RECT_CENTER.x - RECT_HALFSIZE.x * 0.85, RECT_CENTER.x + RECT_HALFSIZE.x * 0.85);
+    const y = random(RECT_CENTER.y - RECT_HALFSIZE.y * 0.85, RECT_CENTER.y + RECT_HALFSIZE.y * 0.85);
+    const rBase = random(R_BASE_MIN, R_BASE_MAX);
+    balls.push({
+      x, y,
+      vx: random([-1,1]) * random(V_BASE*0.4, V_BASE),
+      vy: random([-1,1]) * random(V_BASE*0.4, V_BASE),
+      rBase, r:rBase,
+      amp: random(R_AMP_MIN, R_AMP_MAX),
+      phase: random(TWO_PI),
+      phaseSpeed: random(PHASE_MIN, PHASE_MAX) * TWO_PI,
+      nx: random(1000), ny: random(2000)
+    });
+  }
+}
+function updateBalls(dt){
+  const t = millis()*0.001;
+  const minX = RECT_CENTER.x - RECT_HALFSIZE.x*0.98;
+  const maxX = RECT_CENTER.x + RECT_HALFSIZE.x*0.98;
+  const minY = RECT_CENTER.y - RECT_HALFSIZE.y*0.98;
+  const maxY = RECT_CENTER.y + RECT_HALFSIZE.y*0.98;
+  for(const b of balls){
+    const nfx = (noise(b.nx + t*0.35) * 2 - 1) * V_NOISE;
+    const nfy = (noise(b.ny + t*0.32) * 2 - 1) * V_NOISE;
+    b.vx = lerp(b.vx, nfx, 0.10);
+    b.vy = lerp(b.vy, nfy, 0.10);
+    const sp = sqrt(b.vx*b.vx + b.vy*b.vy);
+    if(sp > V_MAX){ b.vx *= V_MAX/sp; b.vy *= V_MAX/sp; }
+    b.x += b.vx * dt; b.y += b.vy * dt;
+    if(b.x < minX){ b.x = minX; b.vx = abs(b.vx); }
+    if(b.x > maxX){ b.x = maxX; b.vx = -abs(b.vx); }
+    if(b.y < minY){ b.y = minY; b.vy = abs(b.vy); }
+    if(b.y > maxY){ b.y = maxY; b.vy = -abs(b.vy); }
+    b.phase += b.phaseSpeed * dt;
+    const breathe = 1.0 + b.amp * sin(b.phase);
+    const jitter  = 1.0 + 0.03*(noise(b.nx*3.1 + t*1.3, b.ny*2.7) - 0.5)*2.0;
+    b.r = b.rBase * breathe * jitter;
+  }
+}
+
+/* —— 开合曲线 —— */
+function computeGate(){
+  const t = (millis() - cycleStartMs)/1000.0;
+  const cycle = OPEN_DUR + OPEN_HOLD + CLOSE_DUR + CLOSE_HOLD;
+  const tt = t % cycle;
+  if(tt < OPEN_DUR){ return easeOutCubic(tt/OPEN_DUR); }
+  else if(tt < OPEN_DUR + OPEN_HOLD){ return 1.0; }
+  else if(tt < OPEN_DUR + OPEN_HOLD + CLOSE_DUR){
+    return 1.0 - easeInCubic((tt - OPEN_DUR - OPEN_HOLD)/CLOSE_DUR);
+  }else{ return 0.0; }
+}
+function easeOutCubic(p){ return 1.0 - pow(1.0 - p, 3.0); }
+function easeInCubic(p){ return p*p*p; }
+
+/* ========================= 履带 ========================= */
+function drawBelt(){
+  textureWrap(REPEAT, REPEAT);
+  const INITIAL_Y_OFFSET_FRAC = 0.35;
+  const INITIAL_SCALE = 1.30;
+  const INITIAL_ROT_X = PI/2 - PI/18;
+
+  push();
+  translate(0, height * INITIAL_Y_OFFSET_FRAC, 0);
+  scale(INITIAL_SCALE);
+  rotateX(INITIAL_ROT_X);
+
+  const uOffset = (millis()/1000 * SPEED) % 1;
+  if(potTex){ texture(potTex); } else { texture(img); }
+
+  const gl = drawingContext;
+  if(gl && gl.bindTexture){
+    const MIN = (FILTER_MODE==='NEAREST') ? gl.NEAREST_MIPMAP_NEAREST : gl.LINEAR_MIPMAP_LINEAR;
+    const MAG = (FILTER_MODE==='NEAREST') ? gl.NEAREST : gl.LINEAR;
+    try{
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, MIN);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, MAG);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      if(USE_ANISO){
+        const ext = gl.getExtension('EXT_texture_filter_anisotropic') ||
+                    gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic') ||
+                    gl.getExtension('MOZ_EXT_texture_filter_anisotropic');
+        if(ext){
+          const max = gl.getParameter(ext.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 8;
+          gl.texParameterf(gl.TEXTURE_2D, ext.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(ANISO_LEVEL, max));
+        }
+      }
+    }catch(e){}
+  }
+
+  beginShape(TRIANGLE_STRIP);
+  for(let i=0;i<samples.length;i++){
+    const s=samples[i], u=s.u+uOffset;
+    vertex(s.p.x, -BELT_HEIGHT/2, s.p.z, u, 0);
+    vertex(s.p.x,  BELT_HEIGHT/2, s.p.z, u, vScale);
+  }
+  endShape();
+
+  beginShape(TRIANGLE_STRIP);
+  for(let i=samples.length-1;i>=0;i--){
+    const s=samples[i], u=s.u+uOffset;
+    vertex(s.p.x, -BELT_HEIGHT/2, s.p.z, u, 0);
+    vertex(s.p.x,  BELT_HEIGHT/2, s.p.z, u, vScale);
+  }
+  endShape();
+
+  pop();
+}
+
+/* ========================= 20面体：交替10面（不相邻）+ 放射线 + 过渡加载 ========================= */
+function drawDecagonWall(){
+  if(DEC_ALLOW_DRAG && mouseIsPressed && mouseY < height*0.5){
+    if(keyIsDown(SHIFT)) decRotZ += movedX*0.01;
+    else { decRotY += movedX*0.01; decRotX += -movedY*0.01; }
+    decRotX = wrapAngle(decRotX); decRotY = wrapAngle(decRotY); decRotZ = wrapAngle(decRotZ);
+  }
+
+  // 到时切换另一组
+  if(millis() - phaseStart >= SHOW_MS){
+    currentGroup = 1 - currentGroup;      // 偶 ↔ 奇
+    assignGroupTextures(currentGroup);     // 为本组触发淡入；另一组淡出
+    phaseStart = millis();
+  }
+
+  textureWrap(CLAMP, CLAMP);
+
+  push();
+  translate(0, -height * DEC_Y_FRAC, 0);
+  rotateX(decRotX);
+  rotateY(decRotY + (DEC_AUTO_SPIN ? frameCount*DEC_SPIN_SPEED : 0));
+  rotateZ(decRotZ);
+
+  // 侧面
+  const hTop  = -DEC_HEIGHT/2;
+  const hBot  =  DEC_HEIGHT/2;
+  const step  = TWO_PI / DEC_SIDES;
+
+  stroke(DEC_STROKE[0], DEC_STROKE[1], DEC_STROKE[2], DEC_STROKE[3]);
+  strokeWeight(DEC_STROKE_W);
+
+  for(let i=0;i<DEC_SIDES;i++){
+    drawFaceWithTransition(i, step, hTop, hBot);
+  }
+
+  // 放射线：顶/底面 20 个顶点到中心点
+  const cx = 0, cy = 0, cz = 0;
+  stroke(DEC_SPOKE[0], DEC_SPOKE[1], DEC_SPOKE[2], DEC_SPOKE[3]);
+  strokeWeight(DEC_SPOKE_W);
+  noFill();
+  for(let i=0;i<DEC_SIDES;i++){
+    const a = i*step;
+    const x = DEC_RADIUS * Math.cos(a);
+    const z = DEC_RADIUS * Math.sin(a);
+    line(x, hTop, z, cx, cy, cz);
+    line(x, hBot, z, cx, cy, cz);
+  }
+
+  pop();
+}
+
+/* 绘制单个面：处理 from→to 的交叉淡入淡出，并用 FACE_EPSILON 做极小法线位移避免 z 冲突 */
+function drawFaceWithTransition(i, step, hTop, hBot){
+  const a1 = i*step, a2 = (i+1)*step;
+  const x1 = DEC_RADIUS*Math.cos(a1), z1 = DEC_RADIUS*Math.sin(a1);
+  const x2 = DEC_RADIUS*Math.cos(a2), z2 = DEC_RADIUS*Math.sin(a2);
+
+  const fromTex = currentTex[i] || baseTex;
+  const toTex   = targetTex[i];
+
+  let p = 0; // 0..1
+  if(toTex){
+    p = constrain((millis() - transStart[i]) / FACE_FADE_MS, 0, 1);
+    if(p >= 1){
+      currentTex[i] = toTex;
+      targetTex[i] = null;
+    }
+  }
+
+  // 外法线（XZ 平面）
+  const midA = (a1 + a2) * 0.5;
+  const nx = Math.cos(midA), nz = Math.sin(midA);
+
+  // from 层
+  let alphaFrom = (toTex ? (1-p) : 1);
+  if(alphaFrom > 0.001){
+    push();
+    tint(255, alphaFrom*255);
+    texture(fromTex);
+    beginShape(QUADS);
+      vertex(x1, hTop, z1, 0, 0);
+      vertex(x2, hTop, z2, 1, 0);
+      vertex(x2, hBot, z2, 1, 1);
+      vertex(x1, hBot, z1, 0, 1);
+    endShape(CLOSE);
+    noTint();
+    pop();
+  }
+
+  // to 层
+  if(toTex && p > 0.001){
+    const eps = FACE_EPSILON;
+    const x1e = x1 + nx*eps, z1e = z1 + nz*eps;
+    const x2e = x2 + nx*eps, z2e = z2 + nz*eps;
+    push();
+    tint(255, p*255);
+    texture(toTex);
+    beginShape(QUADS);
+      vertex(x1e, hTop, z1e, 0, 0);
+      vertex(x2e, hTop, z2e, 1, 0);
+      vertex(x2e, hBot, z2e, 1, 1);
+      vertex(x1e, hBot, z1e, 0, 1);
+    endShape(CLOSE);
+    noTint();
+    pop();
+  }
+}
+
+/* 交替组的索引集合 */
+function parityIndices(parity){
+  const arr=[]; for(let i=parity;i<DEC_SIDES;i+=2) arr.push(i); return arr;
+}
+
+/* 指定一组（偶 or 奇）切换：该组每个面淡入随机图；另一组全部淡出至底色 */
+function assignGroupTextures(groupParity){
+  const targets = parityIndices(groupParity);
+  const others  = parityIndices(1 - groupParity);
+
+  // 另一组 → 底色（触发淡出）
+  for(const i of others){
+    startTransition(i, baseTex);
+    faceTexIdx[i] = -1;
+  }
+
+  // 本组 10 张随机且当轮互不重复
+  const chosenIdx = takeFromPoolUnique(targets.length);
+  for(let k=0;k<targets.length;k++){
+    const face = targets[k];
+    const imgIdx = chosenIdx[k];
+    startTransition(face, cloudImgs[imgIdx]); // 底色→图片：淡入
+    faceTexIdx[face] = imgIdx;
+  }
+}
+
+/* 启动单面过渡：from = currentTex[i]，to = newTex */
+function startTransition(i, newTex){
+  const cur = currentTex[i] || baseTex;
+  if(cur === newTex && !targetTex[i]) return;   // 无需过渡
+  targetTex[i] = newTex;
+  transStart[i] = millis();
+}
+
+/* 从全局池取 n 个互不重复的图库索引；不足则补整副新牌 */
+function takeFromPoolUnique(n){
+  const out = [];
+  while(out.length < n){
+    if(pickPool.length === 0) refillPool();
+    const idx = pickPool.shift();
+    if(out.indexOf(idx) !== -1) continue;
+    out.push(idx);
+  }
+  return out;
+}
+function refillPool(){
+  pickPool = [];
+  for(let i=0;i<cloudImgs.length;i++) pickPool.push(i);
+  shuffle(pickPool);
+}
+function shuffle(arr){
+  for(let i=arr.length-1;i>0;i--){
+    const j = Math.floor(Math.random()*(i+1));
+    [arr[i],arr[j]] = [arr[j],arr[i]];
+  }
+  return arr;
+}
+
+/* ========================= 跑道路径与贴图 ========================= */
+function buildTrack(){
+  samples = [];
+  const R = ROLLER_RADIUS, C = ROLLER_SPAN/2;
+
+  const pTopL = createVector(-C,0, R);
+  const pTopR = createVector( C,0, R);
+  const pBotR = createVector( C,0,-R);
+  const pBotL = createVector(-C,0,-R);
+
+  const lenTop = p5.Vector.dist(pTopL, pTopR);
+  const lenBot = p5.Vector.dist(pBotL, pBotR);
+  const lenArc = PI * R;
+  loopLength = lenTop + lenBot + lenArc*2;
+
+  const segsTop = max(4, floor(lenTop/100 * DENSITY_PER_100PX));
+  const segsBot = max(4, floor(lenBot/100 * DENSITY_PER_100PX));
+  const segsArc = max(20, floor(lenArc/100 * DENSITY_PER_100PX));
+
+  let acc=0;
+  for(let i=0;i<segsTop;i++){
+    const t=i/(segsTop-1), x=lerp(-C, C, t), z=R;
+    pushSample(createVector(x,0,z), createVector(1,0,0), acc);
+    if(i<segsTop-1) acc += lenTop/(segsTop-1);
+  }
+  { const cx=C, cz=0;
+    for(let i=1;i<segsArc;i++){
+      const a=HALF_PI - i*(PI/(segsArc-1));
+      pushSample(createVector(cx+R*cos(a),0,cz+R*sin(a)), createVector(-sin(a),0,cos(a)), acc);
+      if(i<segsArc-1) acc += lenArc/(segsArc-1);
+    }
+  }
+  for(let i=0;i<segsBot;i++){
+    const t=i/(segsBot-1), x=lerp(C,-C,t), z=-R;
+    pushSample(createVector(x,0,z), createVector(-1,0,0), acc);
+    if(i<segsBot-1) acc += lenBot/(segsBot-1);
+  }
+  { const cx=-C, cz=0;
+    for(let i=1;i<segsArc;i++){
+      const a=-HALF_PI + i*(PI/(segsArc-1));
+      pushSample(createVector(cx - R*cos(a),0,cz + R*sin(a)), createVector(sin(a),0,cos(a)), acc);
+      if(i<segsArc-1) acc += lenArc/(segsArc-1);
+    }
+  }
+  const first=samples[0];
+  samples.push({p:first.p.copy(), t:first.t.copy(), u: loopLength / TILE_SIZE});
+  uScale = loopLength / TILE_SIZE;
+  vScale = BELT_HEIGHT / TILE_SIZE;
+}
+function pushSample(p,tng,acc){ samples.push({ p, t:tng.copy().normalize(), u: acc / TILE_SIZE }); }
+
+function makePOTTexture(){
+  if(!img) return;
+  const pot = n => 1 << Math.ceil(Math.log2(Math.max(1,n)));
+  const potW = pot(img.width), potH = pot(img.height);
+  potTex = createGraphics(potW, potH);
+  potTex.noStroke();
+  for(let y=0; y<potH; y+=img.height){
+    for(let x=0; x<potW; x+=img.width){
+      potTex.image(img, x, y);
+    }
+  }
+}
+
+/* ========================= 杂项 ========================= */
+function keyPressed(){
+  if(key==='s'||key==='S') saveCanvas('racetrack-belt','png');
+  if(key==='r'||key==='R'){
+    useOddGroupFirst = floor(random(2));
+    currentGroup = useOddGroupFirst;
+    pickPool = [];
+    // 重置为底色后再切换，便于观察过渡
+    for(let i=0;i<DEC_SIDES;i++){ currentTex[i]=baseTex; targetTex[i]=null; }
+    assignGroupTextures(currentGroup);
+    phaseStart = millis();
+    cycleStartMs = millis();
+    initMovingBallsInRect();
+  }
+}
+function windowResized(){ resizeCanvas(windowWidth, windowHeight); }
+function wrapAngle(a){ if(a>PI) return a-TWO_PI; if(a<-PI) return a+TWO_PI; return a; }
+
+</script>
+</body>
+</html>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
